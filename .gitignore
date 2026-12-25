@@ -1,0 +1,27 @@
+# Python Bytecode & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Runtime Logs (preserve directory via .gitkeep)
+logs/*
+!logs/.gitkeep
+
+# Bundled Offline Whisper Models (>1.5GB, do not commit to Git)
+models/*
+!models/.gitkeep
+
+# Bundled Local Binaries (e.g. ffmpeg.exe)
+bin/*
+!bin/.gitkeep
+
+# Packaged Distribution Archives
+dist/
+
+# OS & IDE Metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

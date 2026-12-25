@@ -1,0 +1,50 @@
+model:
+  name: large-v3-turbo
+  device: cuda
+  compute_type: float16
+  prefer_local_cache: true
+transcription:
+  language: ja
+  beam_size: 5
+  vad_filter: false
+  condition_on_previous_text: false
+  no_speech_threshold: 0.5
+  compression_ratio_threshold: 2.0
+  log_prob_threshold: -0.8
+  word_timestamps: true
+  hallucination_silence_threshold: 2.0
+audio:
+  extensions:
+  - .wav
+  - .flac
+  - .mp3
+  - .m4a
+  - .m4b
+  - .ogg
+  - .opus
+  - .aac
+  - .wma
+  normalize_loudness: true
+  target_p99: 0.25
+  max_gain: 316.0
+  ffmpeg_path: ''
+output:
+  write_lrc: true
+  lrc_silence_clear_sec: 1.5
+  write_srt: false
+  write_txt: false
+  write_combined_txt: false
+  skip_existing: true
+hallucination_patterns:
+- ^ご視聴ありがとうございました[。!！]*$
+- ^チャンネル登録.*$
+- ^高評価.*$
+- ^字幕制作.*$
+- ^ご覧いただきありがとうございました[。!！]*$
+- ^最後までご視聴.*$
+- ^次回の動画.*$
+- ^次回予告[。!！]*$
+- ^MBCニュース.*$
+- ^駅\s*駅$
+- ^JR東日本.*$
+- ^ホイップクリーム$

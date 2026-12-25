@@ -1,0 +1,4 @@
+# NVIDIA GPU (CUDA 12) 加速运行库
+# 仅在配备 NVIDIA 独立显卡的电脑上安装
+nvidia-cublas-cu12
+nvidia-cudnn-cu12

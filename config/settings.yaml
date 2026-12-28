@@ -27,11 +27,12 @@ audio:
   normalize_loudness: true
   target_p99: 0.25
   max_gain: 316.0
+  chunk_seconds: 600
   ffmpeg_path: ''
 output:
   write_lrc: true
   lrc_silence_clear_sec: 1.5
-  write_srt: false
+  write_srt: true
   write_txt: false
   write_combined_txt: false
   skip_existing: true

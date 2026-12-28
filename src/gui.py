@@ -25,6 +25,9 @@ MODEL_CHOICES = ["large-v3-turbo", "large-v3", "medium", "small"]
 DEVICE_CHOICES = ["cuda", "cpu"]
 
 PROGRESS_START_RE = re.compile(r"\[(\d+)/(\d+)\]\s*(正在转录|跳过|完成|失败):\s*(.+)")
+SUB_PROGRESS_RE = re.compile(
+    r"↳\s*进度\s+(\d+(?:\.\d+)?)%\s+\[([^\]]+)\](?:.*?预计剩余\s*([^\n|]+))?"
+)
 
 
 def enable_high_dpi() -> None:
@@ -62,6 +65,9 @@ class Voice2TextApp:
         self.proc: Optional[subprocess.Popen] = None
         self.log_queue: queue.Queue = queue.Queue()
         self.is_running = False
+        self._cur_file_idx = 0
+        self._cur_file_total = 1
+        self._cur_file_name = ""
 
         self._setup_style()
         self._init_vars()
@@ -319,18 +325,12 @@ class Voice2TextApp:
             "--device",
             self.var_device.get(),
         ]
-        if not self.var_skip.get():
-            cmd.append("--force")
-        if not self.var_lrc.get():
-            cmd.append("--no-lrc")
-        if not self.var_srt.get():
-            cmd.append("--no-srt")
-        if not self.var_txt.get():
-            cmd.append("--no-txt")
-        if not self.var_combined.get():
-            cmd.append("--no-combined")
-        if not self.var_norm.get():
-            cmd.append("--no-normalize")
+        cmd.append("--skip-existing" if self.var_skip.get() else "--force")
+        cmd.append("--lrc" if self.var_lrc.get() else "--no-lrc")
+        cmd.append("--srt" if self.var_srt.get() else "--no-srt")
+        cmd.append("--txt" if self.var_txt.get() else "--no-txt")
+        cmd.append("--combined" if self.var_combined.get() else "--no-combined")
+        cmd.append("--normalize" if self.var_norm.get() else "--no-normalize")
 
         self.is_running = True
         self._current_job_kind = "transcribe"
@@ -415,14 +415,34 @@ class Voice2TextApp:
                     m = PROGRESS_START_RE.search(payload)
                     if m:
                         idx, total, action, name = int(m.group(1)), int(m.group(2)), m.group(3), m.group(4).strip()
+                        self._cur_file_idx = idx
+                        self._cur_file_total = max(total, 1)
+                        self._cur_file_name = name.split(" | ")[0].strip()
+                        self.pbar["maximum"] = 100.0
                         if action in ("完成", "跳过", "失败"):
-                            self.pbar["maximum"] = max(total, 1)
-                            self.pbar["value"] = idx
+                            self.pbar["value"] = (idx / max(total, 1)) * 100.0
                             self.var_progress_text.set(f"{idx} / {total}")
                         else:
-                            self.pbar["maximum"] = max(total, 1)
+                            self.pbar["value"] = ((idx - 1) / max(total, 1)) * 100.0
                             self.var_progress_text.set(f"{idx - 1} / {total}")
-                            self.var_status.set(f"正在转录 [{idx}/{total}]: {name}")
+                            self.var_status.set(f"正在转录 [{idx}/{total}]: {self._cur_file_name}")
+                    else:
+                        sm = SUB_PROGRESS_RE.search(payload)
+                        if sm:
+                            sub_pct = float(sm.group(1))
+                            span_txt = sm.group(2).strip()
+                            eta_txt = (sm.group(3) or "").strip()
+                            total = max(self._cur_file_total, 1)
+                            idx = max(1, self._cur_file_idx)
+                            overall_pct = min(99.9, ((idx - 1) + sub_pct / 100.0) / total * 100.0)
+                            self.pbar["maximum"] = 100.0
+                            self.pbar["value"] = overall_pct
+                            if total == 1:
+                                self.var_progress_text.set(f"{sub_pct:.1f}%")
+                            eta_part = f" · 剩余 {eta_txt}" if eta_txt else ""
+                            self.var_status.set(
+                                f"正在转录 [{idx}/{total}] {sub_pct:.1f}% [{span_txt}]{eta_part}: {self._cur_file_name}"
+                            )
                 elif kind == "done":
                     self.is_running = False
                     self.btn_start.configure(state=tk.NORMAL)

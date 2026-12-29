@@ -1,206 +1,227 @@
+"""Offline-capable faster-whisper wrapper for streaming audio and cached re-exports."""
+
 import gc
+import logging
+import math
 import os
-import re
 import site
 import time
-from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Iterable, Optional, Sequence
 
 import numpy as np
 
-
-@dataclass
-class Cue:
-    start: float
-    end: float
-    text: str
-
-
-def register_nvidia_dlls() -> List[str]:
-    """Register pip-installed NVIDIA cuBLAS/cuDNN DLL folders on Windows."""
-    candidates: List[str] = []
-    search_roots = list(site.getsitepackages())
-    user_sp = site.getusersitepackages()
-    if user_sp and user_sp not in search_roots:
-        search_roots.append(user_sp)
-
-    for sp in search_roots:
-        nvidia_dir = Path(sp) / "nvidia"
-        if nvidia_dir.is_dir():
-            for sub in ("cublas", "cudnn", "cuda_nvrtc", "cuda_runtime"):
-                bin_dir = nvidia_dir / sub / "bin"
-                if bin_dir.is_dir():
-                    candidates.append(str(bin_dir))
-
-    if candidates:
-        os.environ["PATH"] = os.pathsep.join(candidates) + os.pathsep + os.environ.get("PATH", "")
-        if hasattr(os, "add_dll_directory"):
-            for d in candidates:
-                try:
-                    os.add_dll_directory(d)
-                except OSError:
-                    pass
-    return candidates
+from .job_control import JobControl
+from .quality import Cue, RawSegment, Word, clean_segments, confidence, raw_segment
 
 
 TOOL_ROOT = Path(__file__).resolve().parent.parent
+SAMPLE_RATE = 16_000
+logger = logging.getLogger("voice2text")
+_DLL_HANDLES = []
+
+
+@lru_cache(maxsize=1)
+def register_nvidia_dlls() -> list[str]:
+    """Keep DLL directory handles open on Windows. Register each directory once."""
+    if os.name != "nt":
+        return []
+    candidates = []
+    for root in dict.fromkeys([*site.getsitepackages(), site.getusersitepackages()]):
+        if not root:
+            continue
+        for sub in ("cublas", "cudnn", "cuda_nvrtc", "cuda_runtime"):
+            directory = Path(root) / "nvidia" / sub / "bin"
+            if directory.is_dir():
+                candidates.append(str(directory))
+                try:
+                    _DLL_HANDLES.append(os.add_dll_directory(str(directory)))
+                except OSError:
+                    pass
+    if candidates:
+        os.environ["PATH"] = os.pathsep.join([*candidates, os.environ.get("PATH", "")])
+    return candidates
+
+
+def resolve_device(device: str, compute_type: str) -> tuple[str, str]:
+    device, compute_type = device.lower(), compute_type.lower()
+    if device not in ("auto", "cuda", "cpu"):
+        raise ValueError(f"不支持的设备 {device}，请选择 auto / cuda / cpu")
+    if device == "auto":
+        register_nvidia_dlls()
+        import ctranslate2
+
+        try:
+            types = ctranslate2.get_supported_compute_types("cuda") if ctranslate2.get_cuda_device_count() else set()
+        except (RuntimeError, OSError):
+            types = set()
+        device = "cuda" if types else "cpu"
+        if types and compute_type not in types and compute_type not in ("auto", "default"):
+            compute_type = "int8" if "int8" in types else "float32"
+    if device == "cpu" and compute_type in (
+        "float16", "int8_float16", "bfloat16", "int8_bfloat16", "auto", "default",
+    ):
+        compute_type = "int8"
+    return device, compute_type
 
 
 def resolve_local_model_path(model_name: str) -> Optional[Path]:
-    """Check if a bundled portable model exists inside TOOL_ROOT/models/ or as a direct path."""
-    direct = Path(model_name)
-    if direct.is_dir() and (direct / "model.bin").is_file():
-        return direct
+    """Prefer explicit and bundled directories, including incomplete ones for diagnostics."""
+    models = TOOL_ROOT / "models"
+    candidates = [
+        Path(model_name), TOOL_ROOT / model_name, models / model_name,
+        models / f"faster-whisper-{model_name}",
+    ]
+    for path in candidates:
+        if (path / "model.bin").is_file():
+            return path
+    return next((path for path in candidates if path.is_dir()), None)
 
-    rel = TOOL_ROOT / model_name
-    if rel.is_dir() and (rel / "model.bin").is_file():
-        return rel
 
-    models_dir = TOOL_ROOT / "models"
-    for candidate in (
-        models_dir / model_name,
-        models_dir / f"faster-whisper-{model_name}",
-    ):
-        if candidate.is_dir() and (candidate / "model.bin").is_file():
-            return candidate
-    return None
+def resolve_cached_model_path(model_name: str) -> Optional[Path]:
+    """A cache miss is the only reason to consider a first-time download."""
+    from faster_whisper.utils import download_model
+    from huggingface_hub.utils import LocalEntryNotFoundError
+
+    try:
+        return Path(download_model(model_name, local_files_only=True))
+    except LocalEntryNotFoundError:
+        return None
+
+
+def _model_path(name: str, prefer_local_cache: bool) -> Path:
+    path = resolve_local_model_path(name)
+    if path is None and prefer_local_cache:
+        path = resolve_cached_model_path(name)
+    if path is None:
+        from faster_whisper.utils import download_model
+
+        path = Path(download_model(name, local_files_only=False))
+
+    # With no tokenizer.json faster-whisper may consult a different remote model,
+    # even when local_files_only=True. Detect an incomplete model before loading.
+    missing = [file for file in ("model.bin", "config.json", "tokenizer.json")
+               if not (path / file).is_file() or (path / file).stat().st_size == 0]
+    if missing:
+        raise FileNotFoundError(f"本地模型 {path} 缺少有效文件 {', '.join(missing)}，请补全模型")
+    return path
+
+
+def _absolute_segment(seg, offset: float, limit: float) -> RawSegment:
+    """Normalize model-local timestamps and scores before persisting a chunk."""
+    def bounded(seconds):
+        pos = offset + float(seconds)
+        if not math.isfinite(pos):
+            raise ValueError("模型输出的时间戳无效")
+        return min(limit, max(offset, pos))
+
+    def word(w):
+        start = bounded(w.start)
+        return Word(start, max(start, bounded(w.end)), w.word, getattr(w, "probability", None))
+
+    start = bounded(seg.start)
+    return raw_segment(RawSegment(
+        start, max(start, bounded(seg.end)), seg.text,
+        getattr(seg, "avg_logprob", None), getattr(seg, "no_speech_prob", None),
+        tuple(word(w) for w in getattr(seg, "words", None) or ()),
+    ))
+
+
+def _silent_span(item: RawSegment, audio: np.ndarray, offset: float) -> bool:
+    """Allow 150 ms around both edges for alignment error or a quiet onset."""
+    if item.end - item.start < 0.4:
+        return False
+    left = round((item.start - offset - 0.15) * SAMPLE_RATE)
+    right = round((item.end - offset + 0.15) * SAMPLE_RATE)
+    return 0 <= left < right <= audio.size and not np.any(audio[left:right])
 
 
 class LocalWhisperTranscriber:
-    """Offline-capable faster-whisper wrapper tuned for Japanese audio dramas / ASMR."""
-
     def __init__(
         self,
         model_name: str = "large-v3-turbo",
-        device: str = "cuda",
+        device: str = "auto",
         compute_type: str = "float16",
         prefer_local_cache: bool = True,
         hallucination_patterns: Optional[Sequence[str]] = None,
     ):
         os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
         os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
-
         self.dll_dirs = register_nvidia_dlls()
         self.model_name = model_name
-        self.device = device
-        # 跨电脑迁移容错：若目标电脑切换为 CPU 模式，自动将 GPU 专用的 float16 降级为 CPU 高效支持的 int8
-        if str(device).lower() == "cpu" and compute_type in ("float16", "int8_float16", "bfloat16"):
-            compute_type = "int8"
-        self.compute_type = compute_type
-        self.hallucination_res = [re.compile(p) for p in (hallucination_patterns or [])]
+        self.device, self.compute_type = resolve_device(device, compute_type)
+        self.hallucination_patterns = tuple(hallucination_patterns or ())
 
         from faster_whisper import WhisperModel
 
-        t0 = time.time()
-        bundled_path = resolve_local_model_path(model_name)
-        if bundled_path is not None:
-            self.resolved_source = str(bundled_path)
-            self.model = WhisperModel(
-                str(bundled_path),
-                device=device,
-                compute_type=compute_type,
-                local_files_only=True,
+        t0 = time.monotonic()
+        self.resolved_source = str(_model_path(model_name, prefer_local_cache))
+
+        def load():
+            return WhisperModel(
+                self.resolved_source, device=self.device,
+                compute_type=self.compute_type, local_files_only=True,
             )
-        elif prefer_local_cache:
-            try:
-                self.resolved_source = f"hf-cache:{model_name}"
-                self.model = WhisperModel(
-                    model_name,
-                    device=device,
-                    compute_type=compute_type,
-                    local_files_only=True,
-                )
-            except Exception:
-                # Model not yet cached locally; download once then cache for offline reuse
-                self.resolved_source = f"hf-download:{model_name}"
-                self.model = WhisperModel(
-                    model_name,
-                    device=device,
-                    compute_type=compute_type,
-                    local_files_only=False,
-                )
-        else:
-            self.resolved_source = f"hf:{model_name}"
-            self.model = WhisperModel(
-                model_name,
-                device=device,
-                compute_type=compute_type,
-                local_files_only=False,
-            )
-        self.load_seconds = time.time() - t0
 
-    def _is_hallucination(self, text: str) -> bool:
-        t = text.strip()
-        if not t:
-            return True
-        for pat in self.hallucination_res:
-            if pat.match(t):
-                return True
-        return False
+        try:
+            self.model = load()
+        except (RuntimeError, OSError) as exc:
+            cuda_error = any(key in str(exc).lower() for key in ("cuda", "cublas", "cudnn"))
+            if device.lower() != "auto" or self.device != "cuda" or not cuda_error:
+                raise
+            logger.warning("CUDA 初始化失败，切换到 CPU int8：%s", exc)
+            self.device, self.compute_type = "cpu", "int8"
+            self.model = load()
+        self.load_seconds = time.monotonic() - t0
 
-    def _clean_segments(self, raw_segments) -> List[Cue]:
-        raw_items = [
-            (float(seg.start), float(seg.end), seg.text)
-            for seg in raw_segments
-        ]
-        return self._clean_raw_items(raw_items)
+    def _clean_raw_items(self, raw_items: Sequence, **quality_cfg) -> list[Cue]:
+        return clean_segments(raw_items, self.hallucination_patterns, **quality_cfg)
 
-    def _clean_raw_items(
-        self, raw_items: Sequence[Tuple[float, float, str]]
-    ) -> List[Cue]:
-        cleaned: List[Cue] = []
-        prev_text: Optional[str] = None
-        repeat_count = 0
-
-        for raw_start, raw_end, raw_text in raw_items:
-            text = (raw_text or "").strip()
-            if self._is_hallucination(text):
-                continue
-            if text == prev_text:
-                repeat_count += 1
-                if repeat_count >= 2:
-                    continue
-            else:
-                prev_text = text
-                repeat_count = 0
-
-            start = max(0.0, float(raw_start))
-            if cleaned and start < cleaned[-1].start:
-                start = cleaned[-1].start
-            end = float(raw_end)
-            if end <= start:
-                end = start + 0.1
-            cleaned.append(Cue(start=start, end=end, text=text))
-
-        return cleaned
-
-    def _build_transcribe_kwargs(
-        self,
-        language: str = "ja",
-        beam_size: int = 5,
-        vad_filter: bool = False,
-        condition_on_previous_text: bool = False,
-        no_speech_threshold: float = 0.5,
-        compression_ratio_threshold: float = 2.0,
-        log_prob_threshold: float = -0.8,
-        word_timestamps: bool = True,
-        hallucination_silence_threshold: float = 2.0,
-    ) -> dict:
-        lang = None if (not language or language.lower() == "auto") else language
-        kwargs = dict(
-            language=lang,
-            beam_size=beam_size,
-            vad_filter=vad_filter,
-            condition_on_previous_text=condition_on_previous_text,
-            no_speech_threshold=no_speech_threshold,
-            compression_ratio_threshold=compression_ratio_threshold,
-            log_prob_threshold=log_prob_threshold,
-            word_timestamps=word_timestamps,
+    def _retry_uncertain(
+        self, segments: list[RawSegment], audio: np.ndarray, offset: float,
+        language: Optional[str], kwargs: dict, threshold: float, control: JobControl,
+    ) -> None:
+        """Re-decode the three least certain short spans at most, with stricter acceptance."""
+        uncertain = []
+        for i, seg in enumerate(segments):
+            score = confidence(seg)
+            if score is not None and score < threshold and 0.5 <= seg.end - seg.start <= 20:
+                uncertain.append((score, i))
+        retry_kwargs = dict(
+            kwargs, language=language or kwargs["language"],
+            beam_size=max(8, kwargs["beam_size"] + 2), temperature=0.0,
+            condition_on_previous_text=False, vad_filter=False, vad_parameters=None,
         )
-        if word_timestamps and hallucination_silence_threshold is not None:
-            kwargs["hallucination_silence_threshold"] = hallucination_silence_threshold
-        return kwargs
+        for old_score, idx in sorted(uncertain)[:3]:
+            control.check()
+            old = segments[idx]
+            start = max(0, round((old.start - offset) * SAMPLE_RATE))
+            stop = min(len(audio), round((old.end - offset) * SAMPLE_RATE))
+            clip = audio[start:stop]
+            if not np.any(clip):
+                continue
+            try:
+                retry, _ = self.model.transcribe(clip, **retry_kwargs)
+                control.check()
+                alternatives = list(retry)
+            except RuntimeError as exc:
+                logger.warning("低置信度复识失败，保留初次结果：%s", exc)
+                break
+            # Keep the first pass if the retry spans other words, loses too much
+            # coverage, or produces only a high-confidence fragment.
+            if len(alternatives) != 1:
+                continue
+            new = _absolute_segment(alternatives[0], old.start, old.end)
+            new_score = confidence(new)
+            if (
+                new_score is not None and new_score > old_score + 0.05
+                and (new.no_speech_prob or 0.0) < 0.6
+                and new.end - new.start >= 0.65 * (old.end - old.start)
+                and 0.6 * len(old.text.strip()) <= len(new.text.strip()) <= 2 * len(old.text.strip()) + 2
+                and new.text.strip()
+            ):
+                segments[idx] = new
 
     def transcribe(
         self,
@@ -213,27 +234,19 @@ class LocalWhisperTranscriber:
         compression_ratio_threshold: float = 2.0,
         log_prob_threshold: float = -0.8,
         word_timestamps: bool = True,
-        hallucination_silence_threshold: float = 2.0,
-    ) -> Tuple[List[Cue], int, float]:
-        kwargs = self._build_transcribe_kwargs(
-            language=language,
-            beam_size=beam_size,
-            vad_filter=vad_filter,
-            condition_on_previous_text=condition_on_previous_text,
-            no_speech_threshold=no_speech_threshold,
-            compression_ratio_threshold=compression_ratio_threshold,
-            log_prob_threshold=log_prob_threshold,
-            word_timestamps=word_timestamps,
-            hallucination_silence_threshold=hallucination_silence_threshold,
+        hallucination_silence_threshold: Optional[float] = 2.0,
+        **options,
+    ) -> tuple[list[Cue], int, float]:
+        return self.transcribe_chunks(
+            [(0.0, len(audio_16k) / SAMPLE_RATE, audio_16k)],
+            language, beam_size, vad_filter, condition_on_previous_text, no_speech_threshold,
+            compression_ratio_threshold, log_prob_threshold, word_timestamps,
+            hallucination_silence_threshold, **options,
         )
-        seg_iter, info = self.model.transcribe(audio_16k, **kwargs)
-        raw_segments = list(seg_iter)
-        cleaned = self._clean_segments(raw_segments)
-        return cleaned, len(raw_segments), float(info.duration)
 
     def transcribe_chunks(
         self,
-        chunk_iter: Iterable[Tuple[float, float, np.ndarray]],
+        chunk_iter: Iterable[tuple[float, float, np.ndarray]],
         language: str = "ja",
         beam_size: int = 5,
         vad_filter: bool = False,
@@ -242,61 +255,73 @@ class LocalWhisperTranscriber:
         compression_ratio_threshold: float = 2.0,
         log_prob_threshold: float = -0.8,
         word_timestamps: bool = True,
-        hallucination_silence_threshold: float = 2.0,
-        initial_raw_items: Optional[Sequence[Tuple[float, float, str]]] = None,
+        hallucination_silence_threshold: Optional[float] = 2.0,
+        initial_raw_items: Optional[Sequence] = None,
         on_progress: Optional[Callable[[float, int], None]] = None,
-        on_chunk_done: Optional[
-            Callable[[int, float, float, List[Tuple[float, float, str]]], None]
-        ] = None,
-    ) -> Tuple[List[Cue], int, float]:
-        """
-        对流式切块音频逐块执行特征提取与推理，避免超长音频（如 10+ 小时 .m4b）
-        在一次性全量 STFT (complex128) 时耗尽数十 GB 内存。
-        """
-        kwargs = self._build_transcribe_kwargs(
-            language=language,
+        on_chunk_done: Optional[Callable[[int, float, float, list[RawSegment]], None]] = None,
+        *,
+        vad_parameters: Optional[dict] = None,
+        initial_prompt: Optional[str] = None,
+        retry_low_confidence: bool = False,
+        quality_cfg: Optional[dict] = None,
+        control: Optional[JobControl] = None,
+    ) -> tuple[list[Cue], int, float]:
+        """Return cleaned cues, raw segment count and the actual decoded end time."""
+        control = control or JobControl()
+        control.check()
+        quality_cfg = quality_cfg or {}
+        kwargs = dict(
+            language=None if not language or language.lower() == "auto" else language,
             beam_size=beam_size,
             vad_filter=vad_filter,
+            vad_parameters=vad_parameters if vad_filter else None,
             condition_on_previous_text=condition_on_previous_text,
             no_speech_threshold=no_speech_threshold,
             compression_ratio_threshold=compression_ratio_threshold,
             log_prob_threshold=log_prob_threshold,
             word_timestamps=word_timestamps,
-            hallucination_silence_threshold=hallucination_silence_threshold,
+            initial_prompt=initial_prompt or None,
+            hallucination_silence_threshold=hallucination_silence_threshold if word_timestamps else None,
         )
 
-        raw_items: List[Tuple[float, float, str]] = [
-            (float(s), float(e), str(t)) for s, e, t in (initial_raw_items or [])
-        ]
-        max_end_sec = raw_items[-1][1] if raw_items else 0.0
-        last_progress_wall = time.time()
-
-        for chunk_idx, (chunk_start, chunk_end, chunk_audio) in enumerate(
-            chunk_iter, start=1
-        ):
-            if chunk_audio.size == 0:
+        raw_items = [raw_segment(row) for row in (initial_raw_items or ())]
+        decoded_end = 0.0
+        last_progress_wall = control.active_time()
+        for chunk_idx, (start, end, chunk) in enumerate(chunk_iter, start=1):
+            control.check()
+            if not chunk.size:
                 continue
 
-            seg_iter, _ = self.model.transcribe(chunk_audio, **kwargs)
-            for seg in seg_iter:
-                abs_start = chunk_start + max(0.0, float(seg.start))
-                abs_end = chunk_start + float(seg.end)
-                if abs_end > chunk_end + 0.08:
-                    abs_end = chunk_end + 0.08
-                raw_items.append((abs_start, abs_end, seg.text))
-
-                now = time.time()
-                if on_progress is not None and (now - last_progress_wall) >= 15.0:
-                    last_progress_wall = now
-                    on_progress(min(chunk_end, abs_end), len(raw_items))
-
-            max_end_sec = max(max_end_sec, chunk_end)
-            del chunk_audio
-            gc.collect()
-
+            # Detect literal digital silence only, never discard quiet ASMR by amplitude.
+            # Even a silent chunk must advance checkpoints and the real decoded duration.
+            if np.any(chunk):
+                seg_iter, info = self.model.transcribe(chunk, **kwargs)
+                control.check()
+                current = []
+                for seg in seg_iter:
+                    control.check()
+                    item = _absolute_segment(seg, start, end)
+                    if item.start >= end or _silent_span(item, chunk, start):
+                        continue
+                    current.append(item)
+                    now = control.active_time()
+                    if on_progress is not None and now - last_progress_wall >= 15:
+                        last_progress_wall = now
+                        on_progress(item.end, len(raw_items) + len(current))
+                if retry_low_confidence:
+                    self._retry_uncertain(
+                        current, chunk, start, getattr(info, "language", None), kwargs,
+                        quality_cfg.get("confidence_threshold", 0.6), control,
+                    )
+                raw_items.extend(current)
+                del current, seg_iter, info
+                gc.collect()
+            decoded_end = end
+            del chunk
             if on_chunk_done is not None:
-                last_progress_wall = time.time()
-                on_chunk_done(chunk_idx, chunk_start, chunk_end, raw_items)
+                last_progress_wall = control.active_time()
+                on_chunk_done(chunk_idx, start, end, raw_items)
+            control.check()
 
-        cleaned = self._clean_raw_items(raw_items)
-        return cleaned, len(raw_items), max_end_sec
+        cleaned = self._clean_raw_items(raw_items, audio_duration=decoded_end or None, **quality_cfg)
+        return cleaned, len(raw_items), decoded_end

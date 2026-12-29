@@ -1,8 +1,9 @@
 model:
   name: large-v3-turbo
-  device: cuda
+  device: auto
   compute_type: float16
   prefer_local_cache: true
+preset: custom
 transcription:
   language: ja
   beam_size: 5
@@ -13,6 +14,13 @@ transcription:
   log_prob_threshold: -0.8
   word_timestamps: true
   hallucination_silence_threshold: 2.0
+quality:
+  smart_split: true
+  max_chars: 42
+  max_duration: 7.0
+  pause_sec: 0.65
+  repeat_window_sec: 2.0
+  confidence_threshold: 0.6
 audio:
   extensions:
   - .wav
@@ -35,6 +43,7 @@ output:
   write_srt: true
   write_txt: false
   write_combined_txt: false
+  write_review: false
   skip_existing: true
 hallucination_patterns:
 - ^ご視聴ありがとうございました[。!！]*$

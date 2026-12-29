@@ -4,9 +4,10 @@ import subprocess
 import sys
 import threading
 import wave
-from math import gcd
+from contextlib import closing
+from math import gcd, isfinite
 from pathlib import Path
-from typing import Iterator, List, Optional, Tuple
+from typing import Callable, Iterator, List, Optional, Tuple
 
 import numpy as np
 from scipy.signal import resample_poly
@@ -65,6 +66,10 @@ def probe_audio_duration(audio_path: Path, ffmpeg_path: str = "") -> Optional[fl
             creationflags=_win_no_window_flags(),
         )
         stderr_text = proc.stderr.decode("utf-8", errors="replace")
+        # 裸 AAC 和部分 VBR MP3 没有可靠的时长字段。用码率推算的时长
+        # 可能相差数分钟，不能用来决定解码完整性或断点是否有效。
+        if "estimating duration from bitrate" in stderr_text.lower():
+            return None
         m = _DURATION_RE.search(stderr_text)
         if m:
             hrs, mins, secs = int(m.group(1)), int(m.group(2)), float(m.group(3))
@@ -72,6 +77,24 @@ def probe_audio_duration(audio_path: Path, ffmpeg_path: str = "") -> Optional[fl
     except Exception:
         pass
     return None
+
+
+def validate_decoded_duration(
+    audio_path: Path, estimated_sec: Optional[float], decoded_sec: float
+) -> None:
+    """Check the absolute end of decoded audio, including any resumed prefix."""
+    if not isfinite(decoded_sec) or decoded_sec <= 0.0:
+        raise RuntimeError(f"{audio_path.name} 未解码出有效音频")
+    if estimated_sec is None or not isfinite(estimated_sec) or estimated_sec <= 0.0:
+        return
+
+    # 容纳编码器延迟、填充和容器时间戳的偏差。对超长录音也最多放宽 5 秒。
+    tolerance = max(1.0, min(5.0, estimated_sec * 0.005))
+    if estimated_sec - decoded_sec > tolerance:
+        raise RuntimeError(
+            f"{audio_path.name} 可能未解码完整，预计 {estimated_sec:.2f} 秒，"
+            f"实际仅解码至 {decoded_sec:.2f} 秒，请检查源文件"
+        )
 
 
 def normalize_asmr_loudness(
@@ -168,15 +191,24 @@ def _iter_raw_16k_blocks_from_wav(wav_path: Path, start_sec: float = 0.0) -> Ite
         if sw not in (2, 3, 4) or sr <= 0:
             raise ValueError(f"Unsupported WAV format: sw={sw}, sr={sr}")
 
-        if start_sec > 0.0:
-            start_frame = min(nframes, int(round(start_sec * sr)))
+        start_frame = max(0, int(round(start_sec * sr)))
+        if start_frame >= nframes:
+            raise RuntimeError(f"{wav_path.name} 从 {start_sec:.3f} 秒起没有可解码的 WAV 音频帧")
+        if start_frame:
             w.setpos(start_frame)
 
         block_frames = sr * 30  # 每次读取 30 秒
         while True:
             raw = w.readframes(block_frames)
             if not raw:
+                if w.tell() < nframes:
+                    raise RuntimeError(
+                        f"{wav_path.name} WAV 数据提前结束，声明 {nframes} 帧，"
+                        f"仅读取至第 {w.tell()} 帧"
+                    )
                 break
+            if len(raw) % (nch * sw):
+                raise RuntimeError(f"{wav_path.name} WAV 数据含不完整的音频帧")
             arr = _decode_wav_block_to_16k_mono(raw, nch, sw, sr)
             if arr.size > 0:
                 yield arr
@@ -187,7 +219,7 @@ def _iter_raw_16k_blocks_from_ffmpeg(
     ffmpeg_exe: str,
     start_sec: float = 0.0,
 ) -> Iterator[np.ndarray]:
-    cmd: List[str] = [ffmpeg_exe, "-nostdin", "-v", "error"]
+    cmd: List[str] = [ffmpeg_exe, "-nostdin", "-v", "error", "-xerror"]
     if start_sec > 0.0:
         cmd.extend(["-ss", f"{start_sec:.3f}"])
     cmd.extend(
@@ -254,9 +286,15 @@ def _iter_raw_16k_blocks_from_ffmpeg(
 
         proc.wait(timeout=10)
         err_thread.join(timeout=2)
-        if proc.returncode not in (0, None) and not yielded_any:
+        if proc.returncode != 0:
             err_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"ffmpeg 解码失败 ({audio_path.name}): {err_msg}")
+            raise RuntimeError(
+                f"ffmpeg 解码失败 ({audio_path.name}，退出码 {proc.returncode}) {err_msg}"
+            )
+        if carry_bytes:
+            raise RuntimeError(f"{audio_path.name} ffmpeg 输出含不完整的 PCM 采样")
+        if not yielded_any:
+            raise RuntimeError(f"{audio_path.name} ffmpeg 未解码出音频")
     finally:
         # Windows 管道注意：子进程仍在向满缓冲 stdout 写入时，若先 close(stdout) 会死锁阻塞；
         # 必须先终止 ffmpeg 子进程，再安全关闭管道句柄。
@@ -286,6 +324,8 @@ def iter_audio_chunks_16k_mono(
     target_p99: float = 0.25,
     max_gain: float = 316.0,
     ffmpeg_path: str = "",
+    on_decoded: Optional[Callable[[float], None]] = None,
+    check_control: Optional[Callable[[], None]] = None,
 ) -> Iterator[Tuple[float, float, np.ndarray]]:
     """
     流式解码并按静音边界切分长音频（如 10+ 小时的单文件 .m4b 有声书），
@@ -318,33 +358,40 @@ def iter_audio_chunks_16k_mono(
     pending_samples = 0
     consumed_samples = 0
 
-    for block in raw_iter:
-        pending_blocks.append(block)
-        pending_samples += block.size
+    # Cancellation can occur inside a block or while waiting for the next
+    # inference call. Always release the WAV handle or the FFmpeg pipes.
+    with closing(raw_iter):
+        if check_control is not None:
+            check_control()
+        for block in raw_iter:
+            if check_control is not None:
+                check_control()
+            pending_blocks.append(block)
+            pending_samples += block.size
 
-        while pending_samples > target_samples + tail_merge_samples:
-            merged = (
-                pending_blocks[0]
-                if len(pending_blocks) == 1
-                else np.concatenate(pending_blocks)
-            )
-            split_idx = _find_silence_split_sample(merged, target_samples)
-            chunk = np.array(merged[:split_idx], dtype=np.float32, copy=True)
-            remainder = np.array(merged[split_idx:], dtype=np.float32, copy=True)
-            del merged
-
-            pending_blocks = [remainder] if remainder.size > 0 else []
-            pending_samples = remainder.size
-
-            c_start = start_sec + consumed_samples / float(SAMPLE_RATE)
-            consumed_samples += split_idx
-            c_end = start_sec + consumed_samples / float(SAMPLE_RATE)
-
-            if normalize_loudness:
-                chunk = normalize_asmr_loudness(
-                    chunk, target_p99=target_p99, max_gain=max_gain
+            while pending_samples > target_samples + tail_merge_samples:
+                merged = (
+                    pending_blocks[0]
+                    if len(pending_blocks) == 1
+                    else np.concatenate(pending_blocks)
                 )
-            yield c_start, c_end, chunk
+                split_idx = _find_silence_split_sample(merged, target_samples)
+                chunk = np.array(merged[:split_idx], dtype=np.float32, copy=True)
+                remainder = np.array(merged[split_idx:], dtype=np.float32, copy=True)
+                del merged
+
+                pending_blocks = [remainder] if remainder.size > 0 else []
+                pending_samples = remainder.size
+
+                c_start = start_sec + consumed_samples / float(SAMPLE_RATE)
+                consumed_samples += split_idx
+                c_end = start_sec + consumed_samples / float(SAMPLE_RATE)
+
+                if normalize_loudness:
+                    chunk = normalize_asmr_loudness(
+                        chunk, target_p99=target_p99, max_gain=max_gain
+                    )
+                yield c_start, c_end, chunk
 
     if pending_samples > 0:
         final_chunk = (
@@ -357,6 +404,8 @@ def iter_audio_chunks_16k_mono(
         consumed_samples += final_chunk.size
         c_end = start_sec + consumed_samples / float(SAMPLE_RATE)
 
+        if on_decoded is not None:
+            on_decoded(c_end)
         if normalize_loudness:
             final_chunk = normalize_asmr_loudness(
                 final_chunk, target_p99=target_p99, max_gain=max_gain

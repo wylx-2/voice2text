@@ -8,6 +8,7 @@ PRESETS = {
     "audiobook": "普通有声书",
     "drama": "广播剧",
     "asmr": "ASMR / 耳语",
+    "asmr_plus": "ASMR 精听 / 复识",
     "accurate": "高精度（复识）",
 }
 
@@ -35,20 +36,24 @@ _PROFILES = {
         "quality": {"pause_sec": 0.9, "repeat_window_sec": 0.75},
     },
     "accurate": {
-        "transcription": {"beam_size": 8, "word_timestamps": True, "retry_low_confidence": True},
+        "transcription": {"beam_size": 8, "word_timestamps": True, "retry_low_confidence": True,
+                          "stable_decode": True},
     },
 }
+_PROFILES["asmr_plus"] = deepcopy(_PROFILES["asmr"])
+_PROFILES["asmr_plus"]["transcription"].update(_PROFILES["accurate"]["transcription"])
+_PROFILES["asmr_plus"]["transcription"]["whisper_gaps"] = True
 
 TRANSCRIPTION_DEFAULTS = {
     "language": "ja", "beam_size": 5, "vad_filter": False, "vad_parameters": None,
     "condition_on_previous_text": False, "no_speech_threshold": 0.5,
     "compression_ratio_threshold": 2.0, "log_prob_threshold": -0.8,
     "word_timestamps": True, "hallucination_silence_threshold": 2.0,
-    "retry_low_confidence": False, "initial_prompt": None,
+    "retry_low_confidence": False, "initial_prompt": None, "stable_decode": False,
 }
 QUALITY_DEFAULTS = {
     "smart_split": True, "max_chars": 42, "max_duration": 7.0, "pause_sec": 0.65,
-    "repeat_window_sec": 2.0, "confidence_threshold": 0.6,
+    "repeat_window_sec": 2.0, "confidence_threshold": 0.6, "keep_noise_repeats": False,
 }
 AUDIO_DEFAULTS = {
     "normalize_loudness": True, "target_p99": 0.25, "max_gain": 316.0,
@@ -56,7 +61,7 @@ AUDIO_DEFAULTS = {
 }
 OUTPUT_DEFAULTS = {
     "write_lrc": True, "write_srt": True, "write_txt": False, "write_combined_txt": False,
-    "write_review": False, "skip_existing": True, "lrc_silence_clear_sec": 1.5,
+    "write_review": False, "write_diagnostics": False, "skip_existing": True, "lrc_silence_clear_sec": 1.5,
 }
 EXTENSIONS = [".wav", ".flac", ".mp3", ".m4a", ".m4b", ".ogg", ".opus", ".aac", ".wma"]
 
@@ -82,6 +87,10 @@ def resolve_config(cfg: dict, preset: str | None = None) -> dict:
         if section == "audio" and preset is None and "normalize_loudness" in section_cfg:
             # Honor an explicit checkbox saved from the GUI, including for ASMR.
             overrides.pop("normalize_loudness", None)
+        if section == "transcription" and preset is None:
+            for option in ("stable_decode", "retry_low_confidence"):
+                if option in section_cfg:
+                    overrides.pop(option, None)
         result[section] = {**defaults, **section_cfg, **overrides}
         for key, default in defaults.items():
             if isinstance(default, bool) and not isinstance(result[section][key], bool):

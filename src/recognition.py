@@ -17,8 +17,12 @@ class RecognitionSession:
     def __init__(self, config: dict, directory: Path, logger: logging.Logger, control: JobControl | None = None):
         self.control = control or JobControl()
         self.settings = config["model"].copy()
-        self.options = config["transcription"]
+        self.options = config["transcription"].copy()
         self.audio = {key: config["audio"][key] for key in AUDIO_DEFAULTS}
+        if self.options.get("whisper_gaps"):
+            self.options["gap_normalization"] = (
+                (self.audio["target_p99"], self.audio["max_gain"]) if self.audio["normalize_loudness"] else None
+            )
         self.quality = config["quality"]
         self.patterns = config.get("hallucination_patterns", [])
         self.directory = directory
@@ -28,7 +32,11 @@ class RecognitionSession:
 
     def _cache(self, path: Path) -> RecordingCache:
         if self._key is None:
-            self._key = inference_key(self.settings, self.options, self.audio, self.quality)
+            options = self.options
+            if options["stable_decode"] and options["retry_low_confidence"]:
+                # These rules also screen replacement candidates during inference.
+                options = dict(options, retry_patterns=self.patterns)
+            self._key = inference_key(self.settings, options, self.audio, self.quality)
         return RecordingCache.for_audio(self.directory, path, self._key)
 
     def _load_model(self):

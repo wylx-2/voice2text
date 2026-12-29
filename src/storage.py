@@ -62,6 +62,12 @@ def _audio_key(audio: Path) -> str:
 
 def inference_key(model: dict, transcription: dict, audio: dict, quality: dict) -> str:
     """Output types and postprocessing do not change the original recognition."""
+    # Preserve prior non-stable caches. Hints are hashed by content, not filename.
+    transcription = dict(transcription)
+    if not transcription.get("stable_decode"):
+        transcription.pop("stable_decode", None)
+    elif transcription.get("retry_low_confidence"):
+        transcription["refinement_version"] = 3
     name = model["name"]
     model_path = resolve_local_model_path(name) or resolve_cached_model_path(name)
     assets = []
@@ -129,8 +135,10 @@ class RecordingCache:
 
     def save(self, stage: str, end: float, items: list[RawSegment]) -> None:
         self.check_source()
+        # Preserve the six-field layout when no acoustic review metadata is needed.
+        rows = [s[:6] if isinstance(s, RawSegment) and not s.refinement else s for s in items]
         data = {"signature": self.signature, "stage": stage, "audio_name": self.recording.name,
-                "resume_sec": end, "raw_items": items}
+                "resume_sec": end, "raw_items": rows}
         write_atomic(self.path(stage), json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
 
 

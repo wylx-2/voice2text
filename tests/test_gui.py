@@ -54,8 +54,10 @@ class GuiTests(unittest.TestCase):
         self.app._start_job()
         flags = self.app._launch.call_args.args[0]
         for expected in ("--gui-events", "--skip-existing", "--lrc", "--srt", "--no-txt",
-                         "--no-combined", "--no-review", "--normalize", "--smart-split"):
+                         "--no-combined", "--no-review", "--normalize", "--smart-split",
+                         "--no-stable", "--no-retry", "--no-diagnostics"):
             self.assertIn(expected, flags)
+        self.assertEqual(flags[flags.index("--lexicon") + 1], "")
         self.assertEqual(flags[flags.index("--device") + 1], "auto")
         self.assertEqual(flags[flags.index("--preset") + 1], "custom")
         self.dialogs.askyesno.assert_not_called()
@@ -82,14 +84,15 @@ class GuiTests(unittest.TestCase):
         self.assertEqual((percent, count), (100, "1 / 1"))
         self.assertIn("跳过", status)
 
-    def test_combined_or_review_alone(self):
+    def test_combined_review_or_diagnostics_alone(self):
         app = self.app
         app.var_lrc.set(False)
         app.var_srt.set(False)
         app._start_job()
         self.dialogs.showwarning.assert_called_once()
         app._launch.assert_not_called()
-        for flag, var in (("--combined", app.var_combined), ("--review", app.var_review)):
+        for flag, var in (("--combined", app.var_combined), ("--review", app.var_review),
+                          ("--diagnostics", app.var_diagnostics)):
             var.set(True)
             app._start_job()
             self.assertIn(flag, app._launch.call_args.args[0])
@@ -116,6 +119,117 @@ class GuiTests(unittest.TestCase):
         self.assertTrue(config["output"]["write_review"])
         self.assertFalse(config["quality"]["smart_split"])
         self.assertFalse(config["audio"]["normalize_loudness"])
+
+    def test_enhanced_presets_and_manual_switches_roundtrip(self):
+        from src import cli
+
+        app = self.app
+        for preset in ("accurate", "asmr_plus"):
+            app.var_stable.set(False)
+            app.var_retry.set(False)
+            app.var_norm.set(False)
+            app.var_preset.set(gui.PRESETS[preset])
+            app._on_preset_changed(None)
+            self.assertTrue(app.var_stable.get())
+            self.assertTrue(app.var_retry.get())
+            if preset == "asmr_plus":
+                self.assertTrue(app.var_norm.get())
+        app.var_diagnostics.set(True)
+        app.var_stable.set(False)
+        app.var_retry.set(False)
+        app.var_norm.set(False)
+        config = self.target.with_suffix(".yaml")
+        with patch.object(gui, "CONFIG_PATH", config):
+            app._save_settings()
+            app.cfg = gui.load_yaml_config()
+            with patch.multiple(gui.tk, StringVar=Variable, BooleanVar=Variable):
+                app._init_vars()
+        self.assertEqual(app._selected_preset(), "asmr_plus")
+        self.assertFalse(app.var_retry.get())
+        self.assertFalse(app.var_stable.get())
+        self.assertFalse(app.var_norm.get())
+        self.assertTrue(app.var_diagnostics.get())
+        app.var_target.set(str(self.target))
+        app._start_job()
+        args = cli.build_parser().parse_args(app._launch.call_args.args[0][1:] + ["--config", str(config)])
+        effective = cli.configure(args)
+        self.assertFalse(effective["transcription"]["stable_decode"])
+        self.assertFalse(effective["transcription"]["retry_low_confidence"])
+        self.assertFalse(effective["audio"]["normalize_loudness"])
+        self.assertTrue(effective["output"]["write_diagnostics"])
+        app._on_preset_changed(None)
+        app._start_job()
+        self.assertIn("--stable", app._launch.call_args.args[0])
+        self.assertIn("--retry", app._launch.call_args.args[0])
+        app.var_preset.set(gui.PRESETS["asmr"])
+        app._on_preset_changed(None)
+        self.assertFalse(app.var_stable.get())
+        self.assertFalse(app.var_retry.get())
+
+    def test_lexicon_selection_cancellation_and_explicit_clear(self):
+        from src import cli
+
+        app = self.app
+        lexicon = self.target.parent / "用语 表.txt"
+        lexicon.write_text("詞条一\n専用語", encoding="utf-8")
+        blank = lexicon.with_name("blank.txt")
+        blank.write_text("# only a comment", encoding="utf-8")
+        config = self.target.with_suffix(".yaml")
+        with patch("src.gui.filedialog.askopenfilename", side_effect=[str(lexicon), "", str(blank)]):
+            app._choose_lexicon()
+            app._choose_lexicon()
+            app._choose_lexicon()
+        self.dialogs.showerror.assert_called_once()
+        self.assertEqual(app.var_lexicon.get(), str(lexicon))
+        with patch.object(gui, "CONFIG_PATH", config):
+            app._save_settings()
+            app.cfg = gui.load_yaml_config()
+            self.assertEqual(app.cfg["lexicon_file"], str(lexicon))
+            app.cfg["lexicon_file"] = lexicon.name
+            with patch.multiple(gui.tk, StringVar=Variable, BooleanVar=Variable):
+                app._init_vars()
+        self.assertEqual(app.var_lexicon.get(), str(lexicon))
+        app.var_target.set(str(self.target))
+        for requested in (str(lexicon), ""):
+            app.var_lexicon.set(requested)
+            app._start_job()
+            args = app._launch.call_args.args[0]
+            self.assertEqual(args[args.index("--lexicon") + 1], requested)
+            options = cli.configure(cli.build_parser().parse_args(args[1:] + ["--config", str(config)]))
+            self.assertEqual(options["transcription"].get("hotwords"), "詞条一 専用語" if requested else None)
+        for content in (str(app._append_log.call_args_list), str(app._launch.call_args_list),
+                        config.read_text(encoding="utf-8")):
+            self.assertNotIn("専用語", content)
+
+    def test_restore_enhanced_settings_and_legacy_history(self):
+        app = self.app
+        app._apply_options(dict(preset="asmr_plus", stable_decode=False, retry_low_confidence=True,
+                                lexicon_file=str(self.target), formats=["write_diagnostics"]))
+        self.assertFalse(app.var_stable.get())
+        self.assertTrue(app.var_retry.get())
+        self.assertEqual(app.var_lexicon.get(), str(self.target))
+        self.assertEqual([key for key, _, var in app._formats() if var.get()], ["diagnostics"])
+        app._apply_options(dict(preset="accurate", formats=["write_srt"]))
+        self.assertFalse(app.var_stable.get())
+        self.assertTrue(app.var_retry.get())
+        self.assertFalse(app.var_diagnostics.get())
+        self.assertEqual(app.var_lexicon.get(), "")
+
+    def test_diagnostics_open_without_review_markers(self):
+        from src.workspace import OUTPUT_LABELS, TaskWorkspace
+
+        self.assertIn("diagnostics", OUTPUT_LABELS)
+        report = self.target.parent / "diagnostics" / "录音.txt"
+        panel = Mock()
+        panel._selected_result.return_value = {
+            "audio": str(self.target), "outputs": {"diagnostics": str(report), "review": str(self.target)},
+            "review_indices": [2], "review_times": [4.5],
+        }
+        with patch("src.editor.open_editor") as open_editor:
+            TaskWorkspace.open_result(panel, "diagnostics")
+        self.assertEqual(open_editor.call_args.args[1], report)
+        for key in ("review_path", "review_times", "review_indices", "audio_path"):
+            self.assertIsNone(open_editor.call_args.kwargs[key])
 
     def test_overwrite_modes_require_confirmation_and_are_exclusive(self):
         for skip, reexport, expected in ((True, True, "--reexport"), (False, True, "--reexport"),

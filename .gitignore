@@ -19,6 +19,7 @@ bin/*
 
 # Packaged Distribution Archives
 dist/
+config/lexicon.txt
 
 # OS & IDE Metadata
 .DS_Store

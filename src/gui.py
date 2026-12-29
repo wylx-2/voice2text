@@ -8,13 +8,14 @@ import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
 import yaml
 
 from . import history
 from .batch import EVENT_PREFIX
+from .lexicon import load_hotwords
 from .settings import PRESETS
 from .workspace import TaskWorkspace
 
@@ -29,6 +30,14 @@ LANG_CHOICES = [
 ]
 MODEL_CHOICES = ["large-v3-turbo", "large-v3", "medium", "small"]
 DEVICE_CHOICES = ["auto", "cuda", "cpu"]
+ENHANCED_PRESETS = {"asmr_plus", "accurate"}
+
+
+def _lexicon_path(name: str) -> str:
+    """Resolve YAML paths before passing them to the CLI in its own working directory."""
+    if not name:
+        return ""
+    return str(CONFIG_PATH.parent / Path(name).expanduser())
 
 
 def progress_from_line(line: str) -> tuple[float, str, str] | None:
@@ -141,6 +150,10 @@ class Voice2TextApp:
         self.var_model = tk.StringVar(value=model_cfg.get("name", "large-v3-turbo"))
         self.var_device = tk.StringVar(value=model_cfg.get("device", "auto"))
         self.var_preset = tk.StringVar(value=PRESETS.get(self.cfg.get("preset"), PRESETS["custom"]))
+        enhanced = self._selected_preset() in ENHANCED_PRESETS
+        self.var_stable = tk.BooleanVar(value=trans_cfg.get("stable_decode", enhanced))
+        self.var_retry = tk.BooleanVar(value=trans_cfg.get("retry_low_confidence", enhanced))
+        self.var_lexicon = tk.StringVar(value=_lexicon_path(self.cfg.get("lexicon_file", "")))
 
         lang_code = trans_cfg.get("language", "ja")
         lang_label = next((lbl for code, lbl in LANG_CHOICES if code == lang_code), LANG_CHOICES[0][1])
@@ -151,6 +164,7 @@ class Voice2TextApp:
         self.var_txt = tk.BooleanVar(value=bool(out_cfg.get("write_txt", False)))
         self.var_combined = tk.BooleanVar(value=bool(out_cfg.get("write_combined_txt", False)))
         self.var_review = tk.BooleanVar(value=bool(out_cfg.get("write_review", False)))
+        self.var_diagnostics = tk.BooleanVar(value=bool(out_cfg.get("write_diagnostics", False)))
         self.var_smart_split = tk.BooleanVar(value=bool(self.cfg.get("quality", {}).get("smart_split", True)))
         self.var_skip = tk.BooleanVar(value=bool(out_cfg.get("skip_existing", True)))
         self.var_norm = tk.BooleanVar(value=bool(audio_cfg.get("normalize_loudness", True)))
@@ -191,6 +205,7 @@ class Voice2TextApp:
         for choices in (
             [(name, var) for _, name, var in self._formats()],
             [("智能断句", self.var_smart_split), ("轻声响度归一化", self.var_norm),
+             ("稳定解码", self.var_stable), ("局部复识", self.var_retry),
              ("跳过已有文件，仅补缺失格式", self.var_skip)],
         ):
             row = ttk.Frame(options)
@@ -199,6 +214,17 @@ class Voice2TextApp:
                 check = ttk.Checkbutton(row, text=label, variable=var)
                 check.pack(side=tk.LEFT, padx=(0, 16))
                 self.settings_controls.append(check)
+
+        lexicon = ttk.Frame(options)
+        lexicon.pack(fill=tk.X, pady=(4, 0))
+        ttk.Label(lexicon, text="自定义词表（可选）").pack(side=tk.LEFT)
+        path = ttk.Entry(lexicon, textvariable=self.var_lexicon, state="readonly", width=18)
+        path.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        choose = ttk.Button(lexicon, text="选择词表…", command=self._choose_lexicon, width=0)
+        choose.pack(side=tk.LEFT, padx=(0, 6))
+        clear = ttk.Button(lexicon, text="清除", command=lambda: self.var_lexicon.set(""), width=0)
+        clear.pack(side=tk.LEFT)
+        self.settings_controls.extend((path, choose, clear))
 
         footer = ttk.Frame(body)
         footer.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
@@ -225,6 +251,10 @@ class Voice2TextApp:
         self.var_preset.set(PRESETS.get(saved.get("preset"), PRESETS["custom"]))
         self.var_norm.set(saved.get("normalize", True))
         self.var_smart_split.set(saved.get("smart_split", True))
+        # Older runs only retried under the accurate preset and used no local word list.
+        self.var_stable.set(saved.get("stable_decode", False))
+        self.var_retry.set(saved.get("retry_low_confidence", saved.get("preset") == "accurate"))
+        self.var_lexicon.set(_lexicon_path(saved.get("lexicon_file", "")))
         self.var_skip.set(True)
         if saved.get("formats"):
             for flag, _, var in self._formats():
@@ -243,8 +273,26 @@ class Voice2TextApp:
         return next((key for key, label in PRESETS.items() if label == self.var_preset.get()), "custom")
 
     def _on_preset_changed(self, _event) -> None:
-        if self._selected_preset() == "asmr":
+        preset = self._selected_preset()
+        if preset in ("asmr", "asmr_plus"):
             self.var_norm.set(True)
+        custom = self.cfg.get("transcription", {}) if preset == "custom" else {}
+        self.var_stable.set(custom.get("stable_decode", preset in ENHANCED_PRESETS))
+        self.var_retry.set(custom.get("retry_low_confidence", preset in ENHANCED_PRESETS))
+
+    def _choose_lexicon(self) -> None:
+        name = filedialog.askopenfilename(parent=self.root, title="选择 UTF-8 词表，每行一个词或短语",
+                                          filetypes=[("词表", "*.txt"), ("所有文件", "*.*")])
+        if not name:
+            return
+        path = Path(name)
+        try:
+            if not load_hotwords(path):
+                raise ValueError("词表中没有可用词条，请每行填写一个词或短语。")
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("无法使用词表", str(exc), parent=self.root)
+            return
+        self.var_lexicon.set(str(path))
 
     def _formats(self):
         return (
@@ -253,6 +301,7 @@ class Voice2TextApp:
             ("txt", "单轨 TXT", self.var_txt),
             ("combined", "合集 TXT", self.var_combined),
             ("review", "待校对清单", self.var_review),
+            ("diagnostics", "转录检查", self.var_diagnostics),
         )
 
     def _save_settings(self) -> None:
@@ -264,6 +313,9 @@ class Voice2TextApp:
         self.cfg.setdefault("model", {})["name"] = self.var_model.get()
         self.cfg["model"]["device"] = self.var_device.get()
         self.cfg.setdefault("transcription", {})["language"] = self._selected_lang_code()
+        self.cfg["transcription"]["stable_decode"] = self.var_stable.get()
+        self.cfg["transcription"]["retry_low_confidence"] = self.var_retry.get()
+        self.cfg["lexicon_file"] = self.var_lexicon.get()
         self.cfg.setdefault("audio", {})["normalize_loudness"] = self.var_norm.get()
         out = self.cfg.setdefault("output", {})
         out["write_lrc"] = self.var_lrc.get()
@@ -271,6 +323,7 @@ class Voice2TextApp:
         out["write_txt"] = self.var_txt.get()
         out["write_combined_txt"] = self.var_combined.get()
         out["write_review"] = self.var_review.get()
+        out["write_diagnostics"] = self.var_diagnostics.get()
         out["skip_existing"] = self.var_skip.get()
         try:
             save_yaml_config(self.cfg)
@@ -329,11 +382,14 @@ class Voice2TextApp:
             "--model", self.var_model.get(),
             "--language", self._selected_lang_code(),
             "--device", self.var_device.get(),
+            "--lexicon", self.var_lexicon.get(),
         ]
         for flag, _, var in self._formats():
             args.append(f"--{flag}" if var.get() else f"--no-{flag}")
         args.append("--normalize" if self.var_norm.get() else "--no-normalize")
         args.append("--smart-split" if self.var_smart_split.get() else "--no-smart-split")
+        args.append("--stable" if self.var_stable.get() else "--no-stable")
+        args.append("--retry" if self.var_retry.get() else "--no-retry")
         if self.workspace:
             self.workspace.begin_run()
         if reexport:

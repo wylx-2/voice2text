@@ -20,6 +20,7 @@ class RawSegment(NamedTuple):
     avg_logprob: Optional[float] = None
     no_speech_prob: Optional[float] = None
     words: tuple[Word, ...] = ()
+    refinement: str = ""
 
 
 @dataclass
@@ -49,9 +50,11 @@ def _interval(start, end, text) -> tuple[float, float, str]:
 
 def raw_segment(item) -> RawSegment:
     """Restore both the compact JSON representation and legacy (start, end, text)."""
-    if not isinstance(item, (list, tuple)) or len(item) not in (3, 6):
+    if not isinstance(item, (list, tuple)) or len(item) not in (3, 6, 7):
         raise ValueError("转录分段格式无效")
     seg = RawSegment(*item)
+    if seg.refinement not in ("", "noise_repeat", "recovered"):
+        raise ValueError("未知的复核标记")
     if not isinstance(seg.words, (list, tuple)):
         raise ValueError("词时间戳列表无效")
     words = []
@@ -62,7 +65,7 @@ def raw_segment(item) -> RawSegment:
         words.append(Word(*_interval(w.start, w.end, w.word), _score(w.probability)))
     return RawSegment(
         *_interval(seg.start, seg.end, seg.text),
-        _score(seg.avg_logprob, log=True), _score(seg.no_speech_prob), tuple(words)
+        _score(seg.avg_logprob, log=True), _score(seg.no_speech_prob), tuple(words), seg.refinement
     )
 
 
@@ -139,6 +142,10 @@ def _cue(seg: RawSegment, threshold: float) -> Cue:
         reasons.append("无语音概率高")
     if seg.end <= seg.start:
         reasons.append("时间戳异常")
+    if seg.refinement == "recovered":
+        reasons.append("间隙补识")
+    elif seg.refinement == "noise_repeat":
+        reasons.append("疑似环境音重复")
     start = max(0.0, seg.start)
     return Cue(start, max(start + 0.01, seg.end), seg.text.strip(), score, "、".join(reasons))
 
@@ -201,7 +208,7 @@ def clean_segments(
     raw_items: Iterable, hallucination_patterns: Sequence[str] = (), *,
     smart_split: bool = True, max_chars: int = 42, max_duration: float = 7.0,
     pause_sec: float = 0.65, repeat_window_sec: float = 2.0, confidence_threshold: float = 0.6,
-    audio_duration: Optional[float] = None,
+    audio_duration: Optional[float] = None, keep_noise_repeats: bool = False,
 ) -> list[Cue]:
     """Produce non-overlapping cues, without mutating the raw inference cache."""
     if not (max_chars > 0 and max_duration > 0 and pause_sec >= 0 and repeat_window_sec >= 0):
@@ -213,6 +220,8 @@ def clean_segments(
     last_text, last_end, repeats = None, 0.0, 0
     for item in raw_items:
         seg = raw_segment(item)
+        if seg.refinement == "noise_repeat" and not keep_noise_repeats:
+            continue
         text = seg.text.strip()
         if not text or any(p.match(text) for p in patterns):
             continue

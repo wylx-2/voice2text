@@ -6,9 +6,10 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
+from .storage import write_atomic
 from .writers import write_lrc, write_review, write_srt, write_txt
 
-SKIP_DIR_NAMES = {"transcripts", "reviews", "logs", "dist", "models", "bin", "__pycache__", ".git"}
+SKIP_DIR_NAMES = {"transcripts", "reviews", "diagnostics", "logs", "dist", "models", "bin", "__pycache__", ".git"}
 
 
 def natural_sort_key(path: Path) -> tuple:
@@ -74,6 +75,7 @@ class Track:
             "srt": Path(str(base) + ".srt"),
             "txt": root / "transcripts" / (str(relative) + ".txt"),
             "review": root / "reviews" / (str(relative) + ".txt"),
+            "diagnostics": root / "diagnostics" / (str(relative) + ".txt"),
         }
         return cls(" / ".join(relative.parts), {k: p for k, p in paths.items() if output["write_" + k]})
 
@@ -82,7 +84,7 @@ class Track:
         return {k: p for k, p in self.paths.items()
                 if not protect or not p.is_file() or p.stat().st_size == 0}
 
-    def write(self, pending, cues, protect, clear_sec):
+    def write(self, pending, cues, protect, clear_sec, *, diagnostic_report=None):
         for kind, path in pending.items():
             exists = path.is_file()
             if protect and exists:
@@ -97,4 +99,6 @@ class Track:
                 write_txt(cues, path, track_label=self.label, overwrite=replace)
             elif kind == "review":
                 write_review(cues, path, track_label=self.label, overwrite=replace)
+            elif kind == "diagnostics":
+                write_atomic(path, diagnostic_report(), overwrite=replace)
             yield path

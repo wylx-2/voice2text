@@ -8,7 +8,8 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 from . import history
 from .settings import EXTENSIONS, PRESETS
 
-OUTPUT_LABELS = {"srt": "SRT", "lrc": "LRC", "txt": "TXT", "review": "校对清单", "combined": "合集"}
+OUTPUT_LABELS = {"srt": "SRT", "lrc": "LRC", "txt": "TXT", "review": "校对清单",
+                 "diagnostics": "转录检查", "combined": "合集"}
 TRACK_STATES = {"done": "已转录", "cached": "缓存导出", "skipped": "已跳过",
                 "failed": "失败", "collection": "合集"}
 RUN_STATES = {"done": "完成", "cancelled": "已停止", "failed": "有失败", "running": "未结束"}
@@ -46,6 +47,8 @@ def matching_review(path: Path) -> Path | None:
     """Mirror Track.plan's transcripts/<relative>.txt under reviews/."""
     if path.suffix.lower() == ".txt":
         for folder in path.parents:
+            if folder.name.lower() in ("diagnostics", "reviews"):
+                return None
             if folder.name.lower() == "transcripts":
                 review = folder.parent / "reviews" / path.relative_to(folder)
                 return review if review.is_file() else None
@@ -320,8 +323,8 @@ class TaskWorkspace(ttk.Notebook):
         if not kind:
             messagebox.showinfo("处理详情", entry.get("error") or "该音轨没有单独的输出文件，请查看合集。", parent=self)
             return
-        audio = entry.get("audio")
         caption = kind in ("srt", "lrc", "txt")
+        audio = entry.get("audio") if caption else None
         review = outputs.get("review") if caption else None
         open_editor(self.winfo_toplevel(), Path(outputs[kind]), audio_path=Path(audio) if audio else None,
                     review_path=Path(review) if review and Path(review).is_file() else None,

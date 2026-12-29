@@ -27,6 +27,9 @@ def run_options(cfg: dict) -> dict:
         "preset": cfg["preset"], "model": cfg["model"]["name"], "device": cfg["model"]["device"],
         "language": cfg["transcription"]["language"], "normalize": cfg["audio"]["normalize_loudness"],
         "smart_split": cfg["quality"]["smart_split"],
+        "stable_decode": cfg["transcription"]["stable_decode"],
+        "retry_low_confidence": cfg["transcription"]["retry_low_confidence"],
+        "lexicon_file": cfg.get("lexicon_file", ""),
         "formats": [k for k, enabled in cfg["output"].items() if k.startswith("write_") and enabled],
     }
 

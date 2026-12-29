@@ -4,6 +4,7 @@ model:
   compute_type: float16
   prefer_local_cache: true
 preset: custom
+lexicon_file: ''
 transcription:
   language: ja
   beam_size: 5
@@ -44,6 +45,7 @@ output:
   write_txt: false
   write_combined_txt: false
   write_review: false
+  write_diagnostics: false
   skip_existing: true
 hallucination_patterns:
 - ^ご視聴ありがとうございました[。!！]*$

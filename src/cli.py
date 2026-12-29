@@ -10,6 +10,7 @@ import yaml
 
 from .batch import Batch, gui_event, read_queue
 from .job_control import JobCancelled, JobControl
+from .lexicon import load_hotwords
 from .outputs import Track, collect_audio_files, track_names
 from .recognition import RecognitionSession
 from .settings import PRESETS, resolve_config
@@ -27,6 +28,7 @@ FORMATS = {
     "txt": ("write_txt", "单轨 TXT"),
     "combined": ("write_combined_txt", "合集 TXT"),
     "review": ("write_review", "待校对清单"),
+    "diagnostics": ("write_diagnostics", "转录检查"),
 }
 
 
@@ -67,6 +69,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--language", help="识别语言，例如 ja / zh / en / auto")
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), help="计算设备")
     parser.add_argument("--preset", choices=PRESETS, help="识别预设")
+    parser.add_argument("--stable", action=argparse.BooleanOptionalAction, help="固定解码温度，限制重复词串")
+    parser.add_argument("--retry", action=argparse.BooleanOptionalAction, help="对低置信片段做局部复识")
+    parser.add_argument("--lexicon", help="UTF-8 词表路径，每行一词，空字符串关闭")
     for option, (_, label) in FORMATS.items():
         parser.add_argument("--" + option, action=argparse.BooleanOptionalAction, help="生成" + label)
     parser.add_argument("--normalize", action=argparse.BooleanOptionalAction, help="轻声响度归一化")
@@ -82,6 +87,8 @@ def configure(args) -> dict:
     for section, option, value in (
         ("model", "name", args.model), ("model", "device", args.device),
         ("transcription", "language", args.language),
+        ("transcription", "stable_decode", args.stable),
+        ("transcription", "retry_low_confidence", args.retry),
         ("audio", "normalize_loudness", args.normalize), ("quality", "smart_split", args.smart_split),
     ):
         if value is not None:
@@ -89,6 +96,18 @@ def configure(args) -> dict:
     for flag, (key, _) in FORMATS.items():
         if getattr(args, flag) is not None:
             cfg["output"][key] = getattr(args, flag)
+    lexicon = args.lexicon if args.lexicon is not None else cfg.get("lexicon_file")
+    cfg["transcription"].pop("hotwords", None)
+    if lexicon and args.mode != "clear":
+        path = Path(lexicon).expanduser()
+        if args.lexicon is None:
+            path = args.config.parent / path
+        cfg["lexicon_file"] = str(path.resolve())
+        hints = load_hotwords(path)
+        if hints:
+            cfg["transcription"]["hotwords"] = hints
+    else:
+        cfg["lexicon_file"] = ""
     for pattern in cfg.get("hallucination_patterns") or []:
         re.compile(pattern)
     return cfg
@@ -163,7 +182,18 @@ def process_target(target: Path, cfg: dict, mode: str, session: RecognitionSessi
             cues, duration, from_cache = session.recognize(path, recognition_mode, event)
             if batch:
                 batch.check()
-            for written in track.write(pending, cues, protect, output["lrc_silence_clear_sec"]):
+            def diagnostic_report():
+                from .diagnostics import analyze, render_diagnostics, speech_spans
+
+                event(0.999, "正在检查字幕间隙", "转录检查")
+                spans = speech_spans(path, cfg["audio"], batch.check if batch else None)
+                findings = analyze(cues, duration, spans)
+                logger.info("  ↳ 转录检查共 %d 处提示，其中疑似漏识别 %d 处",
+                            len(findings), sum(f.kind == "possible_miss" for f in findings))
+                return render_diagnostics(findings, track.label)
+
+            for written in track.write(pending, cues, protect, output["lrc_silence_clear_sec"],
+                                       diagnostic_report=diagnostic_report):
                 logger.info("  ↳ 已输出文件 %s", written)
             if build_combined:
                 parts.append(render_txt(cues, track.label))
@@ -241,6 +271,11 @@ def main(argv: list[str] | None = None) -> int:
             logger.info("模型 %s | 设备 %s | 语言 %s | 预设 %s | 输出 %s",
                         cfg["model"]["name"], cfg["model"]["device"], cfg["transcription"]["language"],
                         PRESETS[cfg["preset"]], "、".join(formats))
+            opts = cfg["transcription"]
+            logger.info("解码 %s | 束宽 %d | 局部复识 %s | 词表 %s",
+                        "稳定" if opts["stable_decode"] else "自动", opts["beam_size"],
+                        "开启" if opts["retry_low_confidence"] else "关闭",
+                        "开启" if opts.get("hotwords") else "关闭")
         targets = [str(p) for p in dict.fromkeys(Path(name).resolve() for name in args.targets)]
         if args.control_stdin:
             control = JobControl()

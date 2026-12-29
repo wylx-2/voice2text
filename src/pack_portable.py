@@ -18,9 +18,10 @@ MODELS_DIR = TOOL_ROOT / "models"
 BIN_DIR = TOOL_ROOT / "bin"
 DIST_DIR = TOOL_ROOT / "dist"
 PROJECT_FILES = (
+    "docs/evaluation.md",
     "README.md", "使用与迁移指南.md", "requirements.txt", "requirements-cuda.txt",
     "启动界面.bat", "一键转录.bat", "安装依赖.bat", "打包便携资产.bat",
-    "logs/.gitkeep", "bin/.gitkeep", "models/.gitkeep",
+    "logs/.gitkeep", "bin/.gitkeep", "models/.gitkeep", "config/lexicon.example.txt",
 )
 REQUIRED_MODEL_FILES = ("model.bin", "config.json", "tokenizer.json")
 OPTIONAL_MODEL_FILES = ("preprocessor_config.json", "vocabulary.json", "vocabulary.txt")
@@ -178,6 +179,14 @@ def build_zip(zip_path: Path, config: dict, model: Path | None = None, ffmpeg: P
                     archive.write(ffmpeg, "voice2text/bin/ffmpeg.exe", compress_type=zipfile.ZIP_STORED)
                 if config.get("audio", {}).get("ffmpeg_path"):
                     config = {**config, "audio": {**config["audio"], "ffmpeg_path": ""}}
+            # Keep local hints and personal dictionary paths out of both packages.
+            config = {k: v for k, v in config.items() if k != "lexicon_file"}
+            if "transcription" in config:
+                if not isinstance(config["transcription"], dict):
+                    raise ValueError("settings.yaml 中的 transcription 应是配置表")
+                config["transcription"] = {
+                    k: v for k, v in config["transcription"].items() if k not in ("initial_prompt", "hotwords")
+                }
             archive.writestr(
                 "voice2text/config/settings.yaml",
                 yaml.safe_dump(config, allow_unicode=True, sort_keys=False),

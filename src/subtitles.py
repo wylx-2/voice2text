@@ -57,6 +57,8 @@ class Row:
     original: Caption
     value: Caption
     reason: str = ""
+    number_line: int | None = None
+    lrc_end_line: int | None = None
 
 
 def _parse(lines: list[str], kind: str) -> list[Row]:
@@ -68,12 +70,14 @@ def _parse(lines: list[str], kind: str) -> list[Row]:
             i += 1
             continue
         start = end = None
+        number_line = None
         prefix = ""
         first = i
         i += 1
         if kind == ".srt":
             # Keep sequence numbers, cue settings, blank lines and the original newline style.
             if line.strip().isdecimal() and i < len(lines):
+                number_line = first
                 line = lines[i].rstrip("\r\n")
                 i += 1
             times = _RANGE.match(line)
@@ -94,6 +98,7 @@ def _parse(lines: list[str], kind: str) -> list[Row]:
             start = _minutes(prefix.split("[", 1)[1].split("]", 1)[0])
             if rows and rows[-1].value.end is None:
                 previous = rows[-1]
+                previous.lrc_end_line = first
                 previous.value = previous.original = Caption(previous.value.start, start, previous.value.text)
             if not text.strip():
                 continue  # An empty timestamp clears the displayed line during a pause.
@@ -104,7 +109,7 @@ def _parse(lines: list[str], kind: str) -> list[Row]:
                 prefix, left, right, text = match.groups()
                 start, end = _txt_time(left), _txt_time(right)
         caption = Caption(start, end, text)
-        rows.append(Row(first, i, prefix, caption, caption))
+        rows.append(Row(first, i, prefix, caption, caption, number_line=number_line))
     return rows
 
 
@@ -124,9 +129,16 @@ def _mark_txt_reviews(rows: list[Row], lines: list[str] | None, times: list[floa
 
     if lines is None:
         if indices is not None and len(indices) == len(times):
+            by_start = defaultdict(list)
+            for i, row in enumerate(timed, 1):
+                by_start[row.value.start].append(i)
             for number, t in zip(indices, times):
-                if 1 <= number <= len(timed) and timed[number - 1].value.start == int(t) * 1000:
+                candidates = by_start[int(t) * 1000]
+                if number in candidates:
                     timed[number - 1].reason = "待校对"
+                elif len(candidates) == 1 and candidates[0] < number:
+                    # Earlier deletions shift later captions toward the beginning.
+                    timed[candidates[0] - 1].reason = "待校对"
         else:
             # Legacy history only has precise starts. A partial set of matches
             # within one TXT second cannot identify which rows to flag.
@@ -137,22 +149,21 @@ def _mark_txt_reviews(rows: list[Row], lines: list[str] | None, times: list[floa
                     row.reason = "待校对"
         return
 
-    intervals = defaultdict(list)
-    for row in timed:
-        intervals[row.value.start, row.value.end].append(row)
+    matches = defaultdict(list)
+    for i, row in enumerate(timed, 1):
+        matches[row.value.start, row.value.end, row.value.text.strip()].append(i)
     for m, reason, text in _review_entries(lines):
         number, start, end = int(m[1]), milliseconds(m[2]), milliseconds(m[3])
         row = timed[number - 1] if 1 <= number <= len(timed) else None
         # TXT truncates seconds, but the report can round 2.9999 s up to 3.000 s.
-        if row is None or not (row.value.start <= start <= row.value.start + 1000
-                               and row.value.end <= end <= row.value.end + 1000):
-            # A removed row can shift all ordinals. Only trust a unique interval.
-            matches = intervals.get((start // 1000 * 1000, end // 1000 * 1000), ())
-            if len(matches) != 1:
-                continue
-            row = matches[0]
-        if row.value.text.strip() == text:
+        if (row and row.value.text.strip() == text and row.value.start <= start <= row.value.start + 1000
+                and row.value.end <= end <= row.value.end + 1000):
             row.reason = reason
+            continue
+        # After removal, different utterances can still occupy the same TXT second.
+        candidates = matches.get((start // 1000 * 1000, end // 1000 * 1000, text), ())
+        if len(candidates) == 1:
+            timed[candidates[0] - 1].reason = reason
 
 
 class SubtitleDocument:
@@ -171,6 +182,33 @@ class SubtitleDocument:
         self._lines = source.splitlines(keepends=True)
         self.rows = _parse(self._lines, self.kind)
         self.changes: set[int] = set()
+        self._deleted: list[tuple[int, Row]] = []
+
+    @property
+    def can_undo_delete(self) -> bool:
+        return bool(self._deleted)
+
+    @property
+    def dirty(self) -> bool:
+        return bool(self.changes or self._deleted)
+
+    def _reindex_changes(self) -> None:
+        self.changes = {i for i, row in enumerate(self.rows) if row.value != row.original}
+
+    def delete(self, index: int) -> None:
+        """Keep original line offsets and any edits until a successful save."""
+        if not 0 <= index < len(self.rows):
+            raise IndexError("台词序号超出范围。")
+        self._deleted.append((index, self.rows.pop(index)))
+        self._reindex_changes()
+
+    def undo_delete(self) -> int:
+        if not self._deleted:
+            raise ValueError("没有可撤销的删除。")
+        index, row = self._deleted.pop()
+        self.rows.insert(index, row)
+        self._reindex_changes()
+        return index
 
     def mark_reviews(self, path: Path | None = None, times: list[float] | None = None,
                      indices: list[int] | None = None) -> None:
@@ -215,15 +253,41 @@ class SubtitleDocument:
         if "\r" in text or "\0" in text or ("\n" in text and self.kind != ".srt"):
             raise ValueError("LRC 和 TXT 每条只能写一行，请检查换行或无效字符。")
         if not all(line.strip() for line in text.split("\n")):
-            raise ValueError("请填写台词，台词中间也不能留空行。")
+            raise ValueError("台词不能留空行。如需移除整条台词，请点击「删除本条」。")
         row.value = Caption(left, right, text)
         if row.original == row.value:
             self.changes.discard(index)
         else:
             self.changes.add(index)
 
+    def _render_deletions(self, lines: list[str]) -> None:
+        # Keep offsets stable for any remaining edits, including multiline SRT.
+        end_markers = {row.lrc_end_line for row in self.rows if row.lrc_end_line is not None}
+        for _, row in self._deleted:
+            if self.kind == ".srt":
+                first = row.number_line if row.number_line is not None else row.first - 1
+                stop = row.stop
+                while stop < len(lines) and not self._lines[stop].strip():
+                    stop += 1
+                lines[first:stop] = [""] * (stop - first)
+            elif row.first in end_markers:
+                # A lyric's start may also be the preceding lyric's only end.
+                # Keep just its first timestamp as an empty clear marker.
+                line = lines[row.first]
+                lines[row.first] = row.prefix.partition("]")[0] + "]" + line[len(line.rstrip("\r\n")):]
+            else:
+                lines[row.first] = ""
+
+        if self.kind == ".srt":
+            for number, row in enumerate(self.rows, 1):
+                if row.number_line is not None:
+                    i = row.number_line
+                    lines[i] = re.sub(r"\d+", str(number), lines[i], count=1)
+
     def render(self) -> bytes:
         lines = self._lines.copy()
+        if self._deleted:
+            self._render_deletions(lines)
         for index in self.changes:
             row = self.rows[index]
             cue = row.value
@@ -242,14 +306,19 @@ class SubtitleDocument:
             for i in range(row.first + 1, row.stop):
                 lines[i] = ""
         bom = codecs.BOM_UTF8 if self._data.startswith(codecs.BOM_UTF8) else b""
-        return bom + "".join(lines).encode("utf-8")
+        data = bom + "".join(lines).encode("utf-8")
+        # Batch skip mode repairs zero-byte outputs. Preserve an intentionally
+        # cleared transcript as one blank line so it is not transcribed again.
+        if self._deleted and not data:
+            return b"\r\n" if b"\r\n" in self._data else b"\n"
+        return data
 
     def save(self, destination: Path | None = None) -> Path | None:
         """Save in place with a versioned backup, or create a new file exclusively."""
         target = Path(destination) if destination is not None else self.path
         if target.suffix.lower() != self.kind:
             raise ValueError(f"另存为时请保留 {self.kind} 扩展名。")
-        if destination is None and not self.changes:
+        if destination is None and not self.dirty:
             return None
 
         if self.kind == ".srt":
@@ -295,4 +364,5 @@ class SubtitleDocument:
             tmp.unlink(missing_ok=True)
         self.path, self._data, self._lines, self.rows = target, data, lines, rows
         self.changes.clear()
+        self._deleted.clear()
         return backup
